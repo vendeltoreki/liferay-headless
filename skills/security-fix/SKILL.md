@@ -1,124 +1,186 @@
 ---
 
 allowed-tools: [Agent, Bash, Edit, EnterWorktree, Glob, Grep, Read, Skill, Write]
-argument-hint: "<batch slug | batch number | ticket keys> [--triage <directory>]"
-description: Fix one batch of security vulnerability tickets planned by security-triage, from claiming the tickets to a pull request with one commit per ticket. Use when the user asks to fix, implement, or work a security batch, or names a batch from triage.md.
+argument-hint: "<LPD key | comma-separated keys | batch slug | batch number> [--check <PR URL>] [--triage <directory>]"
+description: Fix one security ticket, or one batch planned by security-triage, test-first, or check an existing security PR, until each ticket passes three gates (the fix works, the code matches the repo rules, nothing public names the problem), then open a draft PR with a private verdict. Use when asked to fix, pre-review, or check a security ticket, a security batch, or a security PR.
 name: security-fix
 
 ---
 
-# Fix a Security Batch
+# Security Fix
 
-This skill takes one batch from a `security-triage` plan to one pull request. Each ticket in the batch gets a test that fails without the fix, the fix, and its own commit. Run it once per batch. Batches run in parallel in separate worktrees.
+Take one security ticket, or one batch of them, to a draft PR that a reviewer can approve quickly, because everything they would check by hand has already been checked by something that ran. A batch becomes one PR with the commits of each ticket in turn.
 
-Ticket descriptions hold working reproductions. Read them, but never copy them into code, test names, test data, commit messages, the pull request, or a request to a service outside Jira. A test proves the behavior with values of its own, and is named after the behavior it checks, such as `testGetTitleEscapesProcessName`, never after the attack.
+You orchestrate. Agents do the work, each with an instruction file in this skill's `agents/` folder. Spawn each one as a `general-purpose` agent whose prompt starts with `Read <this skill's folder>/agents/<file> and follow it.`, followed by its inputs.
+
+| Agent | File | Writes code |
+| --- | --- | --- |
+| Builder | `builder.md` | Yes |
+| Fix check | `fix-check.md` | No |
+| Test proof | `test-proof.md` | No (runs tests) |
+| Verifier | `verifier.md` | No |
+
+## Rules
+
+- **Nothing public describes the problem**: commit messages, branch name, PR title and body, code comments, test names, test data, language keys, log and exception messages. Follow "Security Changes" in `.claude/rules/commit.md`, and the `pr` skill's Security Mode.
+
+- **The run folder is private.** It lives outside the repository and holds the reproduction. Never copy anything from it into the repository, a commit, or a PR.
+
+	- One ticket: `<run>` is `~/.claude/security-fix/<KEY>/`.
+	- A batch: the batch folder is `~/.claude/security-fix/<slug>/`, and the `<run>` of each ticket is `~/.claude/security-fix/<slug>/<KEY>/`.
+
+- **Never post anywhere except through the `pr` skill**, never comment on a PR, and never push to someone else's branch.
+
+- **Never mark a PR ready for review.** That stays a human decision.
+
+- **Change Jira only as this skill says**: the claim in **Set Up** and the transitions the `pr` skill makes. Propose everything else, and apply it once the user confirms.
 
 ## Preconditions
 
-- Claude runs from a `liferay-portal` checkout, and `upstream` points at the repository that the pull request targets. Every path below is relative to the root of that checkout.
+- Claude runs from a `liferay-portal` checkout. Every path below is relative to its root.
 
 - `gh` is authenticated, and Jira access works as described in `.claude/rules/jira.md`.
 
-- A `security-triage` run planned the batch. Its output directory holds `triage.md`, and may hold a `batch-<NN>-<slug>.md` file with a deeper analysis.
+- The remote you open PRs against is known. For the Headless team, it is the remote that points at `liferay-headless/liferay-portal`, usually `upstream`. Ask once if it is unclear. `<remote>` below means that remote.
 
 ## Input
 
-`${ARGUMENTS}` names the batch as one of these:
+`${ARGUMENTS}` names the work as one of these:
 
-- **A slug**, such as `staging-export-import-escaping-missing`, with or without the `security-triage-batch-` prefix.
+- **One key** (`LPD-12345`) or its browse URL: one ticket.
 
-- **A batch number** from the **Batches** table of `triage.md`.
+- **Comma-separated keys**: a batch that no triage planned. It must still meet the batch limits in `security-triage`: at most 4 tickets, about 400 lines without tests, one set of code owners, one deploy type.
 
-- **Comma-separated ticket keys**, to fix tickets that no batch holds yet. They must still meet the batch limits of `security-triage`.
+- **A batch slug**, with or without the `security-triage-batch-` prefix, or **a batch number** from the **Batches** table of `triage.md`: a batch from a `security-triage` run. `--triage` names that run's output directory. The default is the newest `${HOME}/security-triage/<yyyy-MM-dd>` that holds a `triage.md`.
 
-`--triage` names the `security-triage` output directory. The default is the newest `${HOME}/security-triage/<yyyy-MM-dd>` that holds a `triage.md`.
+The name of a batch is its slug, or the first key for comma-separated keys.
 
-## Expected Output
+## Modes
 
-- A branch named after the first ticket of the batch, in the worktree `liferay-portal-<first key>`, with one commit per fixed ticket.
+- **Fix** (the default): build the fix for each ticket.
 
-- A pull request created by the `pr` skill, once the user approves it.
-
-- A report, as described in **Report**.
+- **Check** (`--check <PR URL>`): run steps 3–5 once per ticket on the PR's head, write the verdict, and stop. No builder, no push, no PR, no Jira change. Use it to review a teammate's PR, including a batch PR.
 
 ## Workflow
 
-### Resolve the Batch
+The steps run once per batch, except steps 2 to 5, which run once per ticket, in the order of the plan. A single ticket is a batch of one.
 
-1. Find the batch row in the **Batches** table of `triage.md`: its tickets, modules, fix sites, and size. Read the `batch-<NN>-<slug>.md` file of the same batch when there is one. Its fix sites and tests replace those of the row.
+### 0. Intake
 
-1. Search Jira for `labels = "security-triage-batch-<slug>"`. When the label is set, its tickets are the batch, and a ticket that the row names but the label does not has left the batch.
+1. **Resolve the batch.** For a slug or a number, read the batch's row in the **Batches** table of `triage.md`, and the `batch-<NN>-<slug>.md` file of the same batch when there is one. Search Jira for `labels = "security-triage-batch-<slug>"`. When the label is set, its tickets are the batch, and a ticket the row names but the label does not has left it.
 
-1. Fetch each ticket through the REST API: status, assignee, issue type, links, and description. Stop with the reason when a ticket is no longer **Open** and is not **In Progress** for the user, or when it now has a **Duplicate** link. Ask the user whether to go on without it.
+1. **Fetch each ticket** as `.claude/rules/jira.md` describes (fields `summary,description,comment,components,issuelinks,status,assignee,issuetype,labels`).
 
-1. Search for a fix already in review, as **Check the candidate's fix** in `security-triage` describes: `gh pr list --repo <owner>/liferay-portal --search "<KEY>" --state all` for each ticket, in the fork of the team that owns its fix site and in `brianchandotcom/liferay-portal`. Report any open pull request that changes the same fix site, and ask the user before going on.
+1. **Leave out a ticket** when any of these holds, with the evidence:
 
-### Set Up the Worktree
+	1. **Already fixed or in progress**: a merged commit or an open PR names the ticket or changes the same method for the same reason, a **Duplicate** link was added, or the ticket is assigned to someone other than the user and **PT User Headless** (`6365999cf7ad721e785090ce`), the team's placeholder for unclaimed work. Search PRs with `gh pr list --repo <owner>/liferay-portal --search "<KEY>" --state all`, in the fork of the team that owns the fix site and in `brianchandotcom/liferay-portal`.
+	1. **Not a code fix we can make alone**: it needs a product or architecture decision, or belongs to another team's component.
+	1. **No reproduction and no root cause** in the ticket.
 
-Fix each batch on a fresh branch from `upstream/master` in its own worktree, so that several batches can run in parallel and no batch builds on unrelated work.
+	For one ticket, stop and tell the user. For a batch, go on with the rest and list the tickets left out at the plan.
 
-1. Run `git fetch upstream master`.
+1. **Write `<run>/ticket.md`** for each remaining ticket:
 
-1. When Claude already runs in `liferay-portal-<first key>` on the branch `<first key>`, use it. Otherwise create the branch with `git branch <first key> upstream/master`, unless it exists, and call `EnterWorktree` with the name `<first key>`. The `WorktreeCreate` hook checks out the existing branch and sets up the bundle, ports, and database of the worktree. Run the `worktree-status` skill with `status` and give the user the HTTP port.
+	- `# <KEY> <neutral title>`: names the code area, never the problem. The builder takes commit titles from it.
+	- `## Acceptance criteria`, the same for every ticket:
+		- `AC1 The reproduction in Context no longer works.`
+		- `AC2 Every other way to reach the same code is closed the same way.`
+		- `AC3 Users who were allowed to do this before still can.`
+	- `## Context`: the ticket description and comments, verbatim.
+	- `## Triage analysis`: the ticket's section of the batch file, verbatim, when there is one. Its sink, fix, and test are proposals, and its line numbers refer to an older commit.
+	- `## Scope`: the modules to change, inferred from the ticket, the triage analysis, and a code search, marked `(inferred)`.
 
-1. When the branch already has commits of its own, read them. A commit that names a ticket of the batch means a previous run fixed that ticket. Skip it in **Fix Each Ticket**.
+1. **Order the tickets.** Put a ticket whose fix another ticket's fix builds on first. Otherwise keep the order of the batch. Write `<batch>/plan.md` with the order and the Scope of each ticket, and the estimated size of the batch. When the estimate passes about 400 lines without tests, propose which ticket to leave for a later batch.
 
-### Claim the Tickets
+In fix mode, show the user the plan, the tickets left out, and the Jira claim of **Set Up**, and wait for `go`.
 
-Claim every ticket of the batch before writing code, so that the next `security-triage` run leaves them out. For each ticket that is still **Open**:
+### 1. Set Up
 
-1. Assign it to the user: look up their account ID with `GET /rest/api/3/myself`, then `PUT /rest/api/3/issue/<KEY>/assignee`.
+**Fix:**
 
-1. List its transitions with `GET /rest/api/3/issue/<KEY>/transitions`, and apply the one whose target status is **In Progress**. `Bug` uses transition `61`, as in the `start-work` skill. `Regression Bug` may use another ID, so pick it by the target status, not by the ID.
+1. Run `git fetch <remote> master`. The branch is named after the first ticket of the plan: `<first key>`.
 
-Do not run the `start-work` skill itself. It creates a branch per ticket, while the batch shares one branch.
+1. When Claude already runs in the worktree `liferay-portal-<first key>` on that branch, use it. Otherwise create the branch with `git branch <first key> <remote>/master`, unless it exists, and call `EnterWorktree` with the name `<first key>`. The `WorktreeCreate` hook checks out the existing branch and sets up the bundle, ports, and database of the worktree, so that several batches can run in parallel. Run the `worktree-status` skill with `status` and give the user the HTTP port.
 
-### Plan
+1. When the branch already has commits, a commit that names a ticket of the plan means an earlier run built it. Start that ticket at step 3 instead of step 2.
 
-For each ticket, read the description, the batch analysis, and the code on the branch, and settle:
+1. **Claim** each ticket that is still **Open**, so that the next `security-triage` run leaves it out: look up the user's account ID with `GET /rest/api/3/myself` and `PUT /rest/api/3/issue/<KEY>/assignee`, then list its transitions with `GET /rest/api/3/issue/<KEY>/transitions` and apply the one whose target status is **In Progress**. Pick it by the target status, since `Bug` and `Regression Bug` use different IDs. Do not run the `start-work` skill, which makes a branch per ticket.
 
-- **Sink.** The `file:line` where the damage happens, traced from the entry point in **Steps to reproduce**. Check it against the code on the branch, since the line numbers in the triage refer to an older commit.
+**Check:** the working tree must be clean. Run `gh pr view <url> --json commits,headRefOid,headRepository,headRepositoryOwner`, fetch that commit, and do not check it out.
 
-- **Fix.** The change at the sink or below it, so that every entry point reaching the sink is covered, and the precedent in the same code base when there is one. Prefer the remote service, the existing `ModelResourcePermission`, or the existing escaping helper over a new check.
+**Both:** write the merge base (`git merge-base <remote>/master <head>`) to `<batch>/base`.
 
-- **Siblings.** The code with the same shape that the ticket's **Not tested** section or the same class names, such as a second import method next to the reported one. Fix them in the same commit.
+### 2. Build (fix mode)
 
-- **Test.** The test that fails before the fix and passes after it, at the lowest level that reaches the sink. That is a unit test for pure logic such as escaping, and an integration test that runs as a user without the permission for a permission or binding check. Extend an existing test class of the module when one covers the class under change.
+Spawn the Builder with the worktree path, `<run>`, and round `N`, plus `<run>/findings-<N-1>.md` from round 2 on. It ends its reply with `Status: DONE` or `Status: BLOCKED: <reason>`. On `BLOCKED`, reset the ticket's commits (`git reset --hard <ticket base>`), mark the ticket **Not fixed** with the reason, and go on with the next ticket. Before the next ticket, tell the user when a ticket was left out and its fix was what a later ticket builds on.
 
-- **Deploy.** The modules to deploy before the test, and whether a module is in `portal-kernel` or `portal-impl`, which needs `ant deploy install-portal-snapshot` and a server restart.
+### 3. Check
 
-Enter plan mode and present the plan, one section per ticket, with the estimated size of the batch. When the estimate is over about 400 lines, tests excluded, propose which ticket to leave for a later batch.
+The ticket's range is `<ticket base>..<ticket head>`: in fix mode, `<ticket base>` is the head of the branch before the ticket's first round, and `<ticket head>` is the head after its last build. In check mode, take the PR's commits that name the ticket. When they follow each other, the range runs from the parent of the first to the last. When they don't, or no commit names the ticket, use the whole PR range and say so in the verdict. Record each range in `<run>/range`.
 
-### Fix Each Ticket
+In the same message, spawn:
 
-Work through the tickets in the order of the plan. For each one:
+- **Fix check** with the repo path, `<run>`, and the range.
+- **Test proof** with the repo path, `<run>`, and the range. It needs the portal of this checkout running, and it puts the checkout back on the branch when it finishes. Run one Test proof at a time per checkout.
 
-1. **Test.** Write the test. Deploy the modules under test, run it, and confirm that it fails for the reason the plan names. When it passes on the unchanged code, the ticket may already be fixed, or the plan missed the path. Stop working on this ticket, and report it under **Not Fixed**.
+Meanwhile, run the **leak check** yourself on every commit message in the range, the branch name, and each comment, test name, test value, language key, and log or exception message the range adds: flag any word from `git.commit.vulnerability.keywords` in `source-formatter.properties`, any wording that "Security Changes" forbids, any test name that says who may or may not do something, and any value copied from the reproduction.
 
-1. **Fix.** Write the fix and the siblings. Deploy and run the test again until it passes. Run the other tests of the same test class as well.
+`pr-check` runs once per batch in step 6, because it rebases the branch.
 
-1. **Format.** Run the `format-source` skill.
+### 4. Verify
 
-1. **Commit.** Commit the test and the fix together, following `.claude/rules/commit.md`, and its **Security Changes** section above all: the title names the classes and methods the change touches, as a routine change to the same code would, and the commit has no body unless it must link a precedent commit. Use the ticket's own key.
+Spawn the Verifier with `<run>` and the Fix check and Test proof replies, saved in `<run>/raw-<N>.md`. It keeps only findings it can confirm in the code. A finding it could not finish checking blocks.
 
-When a ticket cannot be fixed within the batch, because the test cannot reproduce it, the fix grows past the plan, or it needs a decision of another team, reset the files of that ticket, leave it out of the branch, and report it under **Not Fixed**. Go on with the rest of the batch.
+### 5. Ticket Gates
 
-### Create the Pull Request
+Write `<run>/findings-<N>.md` with `## Blocking` (confirmed blocking findings and leaks) and `## Notes`, then the two gates of the ticket:
 
-1. Run the `pr-check` skill and fix what it reports.
+| Gate | Passes when |
+| --- | --- |
+| **Fix works** | The regression test failed without the fix and passed with it, both run; the test sends a bad input, not only valid ones; and nothing is left open after the Verifier. |
+| **No leak** | The leak check found nothing. |
 
-1. Show the user the commits, the tests, and the tickets under **Not Fixed**, and ask whether to create the pull request. The `pr` skill pushes the branch, so never run it without this approval.
+A gate with no evidence fails: a test that could not run, or a path nobody could verify, is a fail, not a pass.
 
-1. Run the `pr` skill. It turns on its security mode for these tickets, so the title and body of the pull request read like any other change to the same code, and it moves the tickets on.
+- **Both pass** → the next ticket, at step 2. After the last ticket, step 6.
+- **Otherwise, in fix mode, and `N` < 2** → `N = N + 1`, back to step 2 for this ticket.
+- **Otherwise** → in fix mode, reset the ticket's commits and mark it **Not fixed** with its blocking findings, as in step 2. In check mode, record the failure. Go on with the next ticket.
 
-### Report
+### 6. Batch Gate
 
-Reply with:
+When no ticket is left fixed, stop and hand to a human with the blocking findings.
 
-- The branch, the worktree, and the pull request, when there is one.
+Otherwise run the `pr-check` skill on the head of the branch. It covers Source Format, the `pr-reviewer` rules, unit tests, and commit wording, and it rebases the branch on `<remote>/master`. A rebase changes every SHA, so find each ticket's range again by the commits that name it, and update `<run>/range`.
 
-- One line per fixed ticket: its commit, its sink as `file:line`, and its test.
+| Gate | Passes when |
+| --- | --- |
+| **Repo rules** | `pr-check` passes on this head. |
 
-- **Not Fixed.** One line per ticket left out of the branch, with the reason. Propose for each one either another batch or a comment on the ticket, and whether to move it back to **Open** and reassign it to **PT User Headless** (`6365999cf7ad721e785090ce`). Change nothing in Jira until the user confirms it.
+In fix mode, when it fails, give each failure to the Builder of the ticket whose files it names, as round `N + 1` with the failure in `<run>/findings-<N>.md`, at most once per ticket, then rerun `pr-check`. When a ticket's fix changes in that round, run steps 3 to 5 again for it. When it still fails, hand to a human.
 
-- The Jira changes the run made: the assignments and transitions in **Claim the Tickets**, and those the `pr` skill made.
+### 7. Hand-Off
+
+Fix mode only, when every gate passed for at least one ticket:
+
+1. Show the user the commits, the tests, the verdict, and the tickets marked **Not fixed**, and ask whether to create the PR. The `pr` skill pushes the branch, so never run it without this approval.
+1. Run the `pr` skill. It turns on its Security Mode for these tickets, and it moves them on in Jira.
+1. Convert the PR to a draft with `gh pr ready --undo <url>`, since the `pr` skill opens it ready for review.
+
+Then, in both modes, write `<batch>/verdict.md` and reply with it, one block per ticket, then the batch:
+
+```
+<KEY>  range <base 13>..<head 13>  rounds <n>
+Fix works:   PASS|FAIL  test <name>: failed before, passed after | <why not>; <n> ways in checked, <m> open
+No leak:     PASS|FAIL  <where>
+Status:      FIXED | NOT FIXED (<top reasons>)
+
+Batch <name>  head <SHA, 13 chars>  PR <url or none>
+Repo rules:  PASS|FAIL  pr-check <result>
+Left out:    <KEY: reason, one per line, or none>
+For a human: <behavior changes, notes to accept, backports>
+Status:      READY FOR A HUMAN | NOT READY (<top reasons>)
+```
+
+Describe each problem only in general terms. Never write the reproduction into the verdict.
+
+For every ticket left out or **Not fixed**, propose either another batch or a comment on the ticket, and whether to move it back to **Open** and assign it to **PT User Headless**. Change nothing in Jira until the user confirms.
