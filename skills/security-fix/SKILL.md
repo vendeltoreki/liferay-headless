@@ -1,7 +1,7 @@
 ---
 
 allowed-tools: [Agent, Bash, Edit, EnterWorktree, Glob, Grep, Read, Skill, Write]
-argument-hint: "<LPD key | comma-separated keys | batch slug | batch number> [--check <PR URL>] [--triage <directory>]"
+argument-hint: "<LPD key | comma-separated keys | batch slug | batch number> [--check <PR URL>] [--dry-run] [--triage <directory>]"
 description: Fix one security ticket, or one batch planned by security-triage, test-first, or check an existing security PR, until each ticket passes three gates (the fix works, the code matches the repo rules, nothing public names the problem), then open a draft PR with a private verdict. Use when asked to fix, pre-review, or check a security ticket, a security batch, or a security PR.
 name: security-fix
 
@@ -35,6 +35,8 @@ You orchestrate. Agents do the work, each with an instruction file in this skill
 
 - **Change Jira only as this skill says**: the claim in **Set Up** and the transitions the `pr` skill makes. Propose everything else, and apply it once the user confirms.
 
+- **A dry run changes nothing outside this machine**: no Jira write, no push, no PR, no comment. It still reads Jira and GitHub, and fetches `<remote>`.
+
 ## Preconditions
 
 - Claude runs from a `liferay-portal` checkout. Every path below is relative to its root.
@@ -60,6 +62,8 @@ The name of a batch is its slug, or the first key for comma-separated keys.
 - **Fix** (the default): build the fix for each ticket.
 
 - **Check** (`--check <PR URL>`): run steps 3–5 once per ticket on the PR's head, write the verdict, and stop. No builder, no push, no PR, no Jira change. Use it to review a teammate's PR, including a batch PR.
+
+- **Dry run** (`--dry-run`, with a key, keys, or a batch): fix mode without the claim and without the hand-off. Everything else runs as in fix mode, on the local branch and worktree, so it tests the skill on real tickets without touching them. Check mode never changes anything outside this machine, so `--dry-run` adds nothing to it.
 
 ## Workflow
 
@@ -92,7 +96,7 @@ The steps run once per batch, except steps 2 to 5, which run once per ticket, in
 
 1. **Order the tickets.** Put a ticket whose fix another ticket's fix builds on first. Otherwise keep the order of the batch. Write `<batch>/plan.md` with the order and the Scope of each ticket, and the estimated size of the batch. When the estimate passes about 400 lines without tests, propose which ticket to leave for a later batch.
 
-In fix mode, show the user the plan, the tickets left out, and the Jira claim of **Set Up**, and wait for `go`.
+In fix mode, show the user the plan, the tickets left out, and the Jira claim of **Set Up**, and wait for `go`. In a dry run, say that the claim will be skipped.
 
 ### 1. Set Up
 
@@ -104,7 +108,7 @@ In fix mode, show the user the plan, the tickets left out, and the Jira claim of
 
 1. When the branch already has commits, a commit that names a ticket of the plan means an earlier run built it. Start that ticket at step 3 instead of step 2.
 
-1. **Claim** each ticket that is still **Open**, so that the next `security-triage` run leaves it out: look up the user's account ID with `GET /rest/api/3/myself` and `PUT /rest/api/3/issue/<KEY>/assignee`, then list its transitions with `GET /rest/api/3/issue/<KEY>/transitions` and apply the one whose target status is **In Progress**. Pick it by the target status, since `Bug` and `Regression Bug` use different IDs. Do not run the `start-work` skill, which makes a branch per ticket.
+1. **Claim** each ticket that is still **Open**, so that the next `security-triage` run leaves it out: look up the user's account ID with `GET /rest/api/3/myself` and `PUT /rest/api/3/issue/<KEY>/assignee`, then list its transitions with `GET /rest/api/3/issue/<KEY>/transitions` and apply the one whose target status is **In Progress**. Pick it by the target status, since `Bug` and `Regression Bug` use different IDs. Do not run the `start-work` skill, which makes a branch per ticket. In a dry run, skip the claim, and record in `<batch>/would-change.md` the assignment and the transition each ticket would get.
 
 **Check:** the working tree must be clean. Run `gh pr view <url> --json commits,headRefOid,headRepository,headRepositoryOwner`, fetch that commit, and do not check it out.
 
@@ -160,7 +164,7 @@ In fix mode, when it fails, give each failure to the Builder of the ticket whose
 
 ### 7. Hand-Off
 
-Fix mode only, when every gate passed for at least one ticket:
+Fix mode only, when every gate passed for at least one ticket. In a dry run, skip the three steps below and do not ask about a PR. Add to `<batch>/would-change.md` that the `pr` skill would push `<first key>`, open a PR from it, and move the fixed tickets on, and that the PR would become a draft.
 
 1. Show the user the commits, the tests, the verdict, and the tickets marked **Not fixed**, and ask whether to create the PR. The `pr` skill pushes the branch, so never run it without this approval.
 1. Run the `pr` skill. It turns on its Security Mode for these tickets, and it moves them on in Jira.
@@ -183,4 +187,6 @@ Status:      READY FOR A HUMAN | NOT READY (<top reasons>)
 
 Describe each problem only in general terms. Never write the reproduction into the verdict.
 
-For every ticket left out or **Not fixed**, propose either another batch or a comment on the ticket, and whether to move it back to **Open** and assign it to **PT User Headless**. Change nothing in Jira until the user confirms.
+In a dry run, write `PR dry run` in the batch line of the verdict, and reply with `<batch>/would-change.md` after it. The branch and the worktree stay local. Tell the user how to remove them, or how to rerun the batch without `--dry-run` to claim the tickets and open the PR from the same branch.
+
+For every ticket left out or **Not fixed**, propose either another batch or a comment on the ticket, and whether to move it back to **Open** and assign it to **PT User Headless**. Change nothing in Jira until the user confirms. In a dry run, only list these proposals.
