@@ -216,3 +216,5 @@ Write `triage.md` and reply with:
 - The **Needs Your Decision** list.
 
 Give the full path of `triage.md`.
+
+Each batch is then fixed with the `security-fix` skill, one run per batch.
